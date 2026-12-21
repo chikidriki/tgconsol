@@ -1,0 +1,5 @@
+name: TgConsole
+version: '${project.version}'
+main: ru.tgconsole.TgConsole
+api-version: '26.3'
+description: Консоль сервера в Telegram-боте
