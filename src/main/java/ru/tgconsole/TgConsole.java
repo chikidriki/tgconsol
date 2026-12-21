@@ -1,6 +1,8 @@
 package ru.tgconsole;
 
 import org.bukkit.Bukkit;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.ByteArrayOutputStream;
@@ -10,6 +12,8 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -18,6 +22,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Callable;
 import java.util.regex.Pattern;
 
 /**
@@ -38,6 +43,13 @@ public final class TgConsole extends JavaPlugin {
     private final Set<String> blocked = new HashSet<>();
     private final List<Pattern> ignore = new ArrayList<>();
     private final ConcurrentLinkedQueue<String> pending = new ConcurrentLinkedQueue<>();
+
+    // публичные команды для групп (например /online)
+    private final Map<String, String> publicCommands = new LinkedHashMap<>();
+    private final Set<Long> publicChats = new HashSet<>();
+    private final Map<String, Long> cooldowns = new ConcurrentHashMap<>();
+    private String brand = "StarBox";
+    private long cooldownMs = 3000L;
 
     private File logFile;
     private long logPos;
@@ -67,6 +79,23 @@ public final class TgConsole extends JavaPlugin {
             } catch (Exception e) {
                 getLogger().warning("Неверное регулярное выражение в ignore-patterns: " + p);
             }
+        }
+
+        brand = getConfig().getString("brand", "StarBox");
+        cooldownMs = Math.max(0, getConfig().getInt("public-cooldown-seconds", 3)) * 1000L;
+        publicChats.addAll(getConfig().getLongList("public-chats"));
+        ConfigurationSection section = getConfig().getConfigurationSection("public-commands");
+        if (section != null) {
+            for (String key : section.getKeys(false)) {
+                String response = section.getString(key + ".response");
+                if (response != null && !response.isBlank()) {
+                    publicCommands.put(key.toLowerCase(Locale.ROOT), response);
+                }
+            }
+        } else {
+            // старый config.yml без раздела public-commands: включаем команды по умолчанию
+            publicCommands.put("online", "[ * ] Сейчас %online% из %max% игроков на сервере.");
+            publicCommands.put("players", "[ * ] Игроки онлайн: %players%");
         }
 
         logFile = new File(Bukkit.getWorldContainer(), "logs/latest.log");
@@ -147,18 +176,35 @@ public final class TgConsole extends JavaPlugin {
         if (text.isEmpty()) {
             return;
         }
+        boolean group = u.chatId() < 0;
+        String first = text.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+        boolean slash = first.startsWith("/");
+        String cmd = slash ? first.substring(1) : first;
+        int at = cmd.indexOf('@');
+        if (at >= 0) {
+            cmd = cmd.substring(0, at);
+        }
+
+        // публичные команды (/online и т.п.) доступны всем, ответом на сообщение
+        if (slash && publicCommands.containsKey(cmd)) {
+            handlePublic(u, cmd);
+            return;
+        }
+
+        // в группах больше ничего не выполняется: консоль только в личных сообщениях админов
+        if (group) {
+            if (slash && cmd.equals("id")) {
+                api.sendMessage(u.chatId(), "Ваш Telegram ID: <code>" + u.userId() + "</code>", true, u.messageId());
+            }
+            return;
+        }
+
         if (!admins.contains(u.userId())) {
             api.sendMessage(u.chatId(), "⛔ Нет доступа.\nВаш Telegram ID: <code>" + u.userId()
                     + "</code>\nДобавьте его в список admins в config.yml.", true);
             return;
         }
-        String first = text.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
-        if (first.startsWith("/")) {
-            String cmd = first.substring(1);
-            int at = cmd.indexOf('@');
-            if (at >= 0) {
-                cmd = cmd.substring(0, at);
-            }
+        if (slash) {
             String args = text.contains(" ") ? text.substring(text.indexOf(' ') + 1).trim() : "";
             switch (cmd) {
                 case "start", "help" -> {
@@ -185,13 +231,57 @@ public final class TgConsole extends JavaPlugin {
         runConsoleCommand(u.chatId(), text.startsWith("/") ? text.substring(1) : text);
     }
 
+    private record Snapshot(int online, int max, String names) {
+    }
+
+    private void handlePublic(TelegramApi.Update u, String cmd) {
+        if (u.chatId() < 0 && !publicChats.isEmpty() && !publicChats.contains(u.chatId())) {
+            return; // эта группа не в списке public-chats
+        }
+        long now = System.currentTimeMillis();
+        String key = u.chatId() + ":" + u.userId() + ":" + cmd;
+        Long last = cooldowns.get(key);
+        if (last != null && now - last < cooldownMs) {
+            return; // защита от спама
+        }
+        if (cooldowns.size() > 5000) {
+            cooldowns.clear();
+        }
+        cooldowns.put(key, now);
+
+        Snapshot snap;
+        try {
+            Callable<Snapshot> task = () -> {
+                StringBuilder names = new StringBuilder();
+                for (Player p : Bukkit.getOnlinePlayers()) {
+                    if (names.length() > 0) {
+                        names.append(", ");
+                    }
+                    names.append(p.getName());
+                }
+                return new Snapshot(Bukkit.getOnlinePlayers().size(), Bukkit.getMaxPlayers(), names.toString());
+            };
+            snap = Bukkit.getScheduler().callSyncMethod(this, task).get(3, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            snap = new Snapshot(0, 0, "");
+        }
+        String body = publicCommands.get(cmd)
+                .replace("%online%", String.format(Locale.US, "%,d", snap.online()))
+                .replace("%max%", String.format(Locale.US, "%,d", snap.max()))
+                .replace("%players%", snap.names().isEmpty() ? "никого нет" : snap.names());
+        String message = "<b>[" + escape(brand) + "]</b> " + escape(cmd)
+                + "\n<blockquote>" + escape(body) + "</blockquote>";
+        api.sendMessage(u.chatId(), message, true, u.messageId());
+    }
+
     private String helpText() {
         return "<b>Консоль сервера</b>\n"
                 + "Любое сообщение выполняется как команда в консоли (со слэшем или без).\n\n"
                 + "/logs on, /logs off — включить или выключить поток логов в этом чате\n"
                 + "/tail 30 — последние 30 строк лога\n"
                 + "/id — ваш Telegram ID\n"
-                + "/help — эта справка\n\n"
+                + "/help — эта справка\n"
+                + "Публичные команды для групп: " + String.join(", ", publicCommands.keySet().stream().map(k -> "/" + k).toList()) + "\n\n"
                 + "Пример: <code>list</code>, <code>say Привет</code>, <code>lp user Ник parent set god</code>";
     }
 

@@ -21,7 +21,7 @@ import java.util.Map;
 /** Минимальный клиент Telegram Bot API (без сторонних библиотек, кроме Gson из Paper). */
 final class TelegramApi {
 
-    record Update(long updateId, long chatId, long userId, String text) {
+    record Update(long updateId, long chatId, long userId, long messageId, String text) {
     }
 
     private final HttpClient http = HttpClient.newBuilder()
@@ -69,20 +69,26 @@ final class TelegramApi {
             JsonObject u = el.getAsJsonObject();
             long id = u.get("update_id").getAsLong();
             if (!u.has("message")) {
-                out.add(new Update(id, 0, 0, null));
+                out.add(new Update(id, 0, 0, 0, null));
                 continue;
             }
             JsonObject m = u.getAsJsonObject("message");
             long chat = m.getAsJsonObject("chat").get("id").getAsLong();
             long user = m.has("from") ? m.getAsJsonObject("from").get("id").getAsLong() : 0L;
+            long messageId = m.has("message_id") ? m.get("message_id").getAsLong() : 0L;
             String text = m.has("text") ? m.get("text").getAsString() : null;
-            out.add(new Update(id, chat, user, text));
+            out.add(new Update(id, chat, user, messageId, text));
         }
         return out;
     }
 
     /** Отправить сообщение. При лимите Telegram (429) один раз подождёт и повторит. */
     boolean sendMessage(long chatId, String text, boolean html) {
+        return sendMessage(chatId, text, html, 0L);
+    }
+
+    /** То же, но ответом (reply) на сообщение replyTo; replyTo = 0 значит обычное сообщение. */
+    boolean sendMessage(long chatId, String text, boolean html, long replyTo) {
         try {
             for (int attempt = 0; attempt < 2; attempt++) {
                 Map<String, String> p = new LinkedHashMap<>();
@@ -91,6 +97,9 @@ final class TelegramApi {
                 p.put("disable_web_page_preview", "true");
                 if (html) {
                     p.put("parse_mode", "HTML");
+                }
+                if (replyTo != 0L) {
+                    p.put("reply_parameters", "{\"message_id\":" + replyTo + ",\"allow_sending_without_reply\":true}");
                 }
                 JsonObject res = call("sendMessage", p, 20);
                 if (res.has("ok") && res.get("ok").getAsBoolean()) {
